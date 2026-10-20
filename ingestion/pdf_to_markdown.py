@@ -64,7 +64,7 @@ class PDFToMarkdownConverter:
 if __name__ == "__main__":
     repo_root = Path(__file__).resolve().parents[1]
 
-    input_dir = repo_root / "data" / "raw_pdfs"
+    input_dir = repo_root / "data" / "raw pdfs"
     output_dir = repo_root / "data" / "markdown"
 
     converter = PDFToMarkdownConverter()
