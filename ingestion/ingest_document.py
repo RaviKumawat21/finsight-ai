@@ -1,116 +1,90 @@
-import os
+"""Command-line ingestion of PDF annual reports.
+
+    python -m ingestion.ingest_document "data/raw pdfs/2024_Apple.pdf"
+    python -m ingestion.ingest_document "data/raw pdfs"            # every PDF in a folder
+
+Company and fiscal year are read from file names like `2024_Apple.pdf` unless given
+with --company / --year. Chunks already in the index for the same company, year and file
+are reused instead of being embedded again.
+"""
+
+import argparse
+import hashlib
+import logging
+import shutil
 from pathlib import Path
 
-from dotenv import load_dotenv
-from langchain_openai import AzureOpenAIEmbeddings
-
-from ingestion.pdf_to_markdown import PDFToMarkdownConverter
-from ingestion.chunking import chunk_markdown
-from vectorstore.azure_ai_search import AzureAISearchVectorStore
-from rag.kpi_extractor_rag import extract_financial_metrics
-from database.save_metrics import save_metrics
-from vectorstore.azure_ai_search import Retriever
-
-load_dotenv()
+from core.config import get_settings
+from database import repository
+from database.db import init_db
+from ingestion.pipeline import run_ingestion
+from vectorstore.create_index import ensure_index
 
 
-def parse_company_year(pdf_file: Path) -> tuple[str, str]:
-    """Parse company and year from a PDF filename.
-
-    Supports names like `2024_Apple.pdf` and `2024_AnnualReport_Apple.pdf`.
-    """
-    stem = pdf_file.stem
-    parts = stem.split("_")
-
-    if parts and parts[0].isdigit():
-        year = parts[0]
-        company = parts[-1]
-    elif len(parts) >= 2:
-        company = parts[0]
-        year = parts[1]
-    else:
-        company = stem
-        year = ""
-
+def parse_company_year(pdf_file: Path) -> tuple[str, int | None]:
+    """Parse names like `2024_Apple.pdf`, `Apple_2024.pdf` or `2024_AnnualReport_Apple.pdf`."""
+    parts = [p for p in pdf_file.stem.replace("-", "_").split("_") if p]
+    years = [p for p in parts if p.isdigit() and len(p) == 4]
+    year = int(years[0]) if years else None
+    names = [p for p in parts if p not in years and p.lower() not in {"annualreport", "annual", "report", "10k"}]
+    company = names[-1] if names else pdf_file.stem
     return company, year
 
 
-def ingest_document(
-    pdf_path: str,
-    embeddings,
-    vector_store
-) -> None:
-    """
-    Ingest a single PDF document.
-    """
-    pdf_file = Path(pdf_path)
-
-    company, year = parse_company_year(pdf_file)
-    print(f"Ingesting {pdf_file.name} as company={company!r}, year={year!r}")
-
-    converter = PDFToMarkdownConverter()
-
-    markdown_file = converter.convert_pdf(
-        pdf_path=pdf_path,
-        output_dir="data/markdown"
-    )
-
-    chunks = chunk_markdown(
-        markdown_file=markdown_file,
-        embeddings=embeddings
-    )
-
-    print(f"Generated {len(chunks)} chunks for {pdf_file.name}")
-
-    vector_store.upload_chunks(
-        chunks=chunks, 
-        embeddings=embeddings,
-        company=company,
-        year=year,
-        source_file=pdf_file.name
-    )
-
-    # Extract financial metrics using the newly ingested data
-    metrics = extract_financial_metrics(
-        retriever=Retriever(vector_store.client),
-        company=company,
-        year=int(year) if year.isdigit() else None
-    )
-
-    # Persist metrics to PostgreSQL
-    if metrics:
-        save_metrics(company=company, year=int(year) if str(year).isdigit() else None, metrics=metrics)
+def file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for block in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
 
 
-def ingest_directory(input_dir: str) -> None:
-    """
-    Ingest all PDFs from a directory.
-    """
-    embeddings = AzureOpenAIEmbeddings(
-        model=os.getenv("AZURE_OPENAI_EMBEDDING_DEPLOYMENT"),
-        azure_endpoint=os.getenv("AZURE_OPENAI_ENDPOINT"),
-        api_key=os.getenv("AZURE_OPENAI_API_KEY"),
-        api_version=os.getenv("AZURE_OPENAI_API_VERSION")
-    )
+def ingest_file(pdf_file: Path, company: str | None = None, year: int | None = None) -> None:
+    parsed_company, parsed_year = parse_company_year(pdf_file)
+    company = company or parsed_company
+    year = year or parsed_year
+    if not year:
+        raise SystemExit(f"Could not read a fiscal year from {pdf_file.name}; pass --year.")
 
-    vector_store = AzureAISearchVectorStore(
-        endpoint=os.getenv("AZURE_SEARCH_ENDPOINT"),
-        api_key=os.getenv("AZURE_SEARCH_API_KEY"),
-        index_name=os.getenv("AZURE_SEARCH_INDEX_NAME")
-    )
+    existing = repository.find_report(company, year)
+    if existing:
+        print(f"{company} FY{year} already exists (report {existing.id}, status {existing.status}).")
+        if existing.status == "ready":
+            return
+        report_id = existing.id
+    else:
+        settings = get_settings()
+        settings.upload_dir.mkdir(parents=True, exist_ok=True)
+        report = repository.create_report(company, year, pdf_file.name, file_sha256(pdf_file))
+        stored = settings.upload_dir / f"{report.id}_{pdf_file.name}"
+        shutil.copyfile(pdf_file, stored)
+        repository.update_report(report.id, pdf_path=str(stored))
+        report_id = report.id
 
-    pdf_files = list(Path(input_dir).glob("*.pdf"))
+    print(f"Ingesting {pdf_file.name} as {company} FY{year} (report {report_id})")
+    run_ingestion(report_id)
+    final = repository.get_report(report_id)
+    print(f"-> {final.status}" + (f": {final.error}" if final.error else ""))
 
-    print(f"Found {len(pdf_files)} PDF(s)")
 
-    for pdf_file in pdf_files:
-        ingest_document(
-            pdf_path=str(pdf_file),
-            embeddings=embeddings,
-            vector_store=vector_store
-        )
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("path", help="PDF file or folder of PDFs")
+    parser.add_argument("--company")
+    parser.add_argument("--year", type=int)
+    args = parser.parse_args()
+
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
+    logging.getLogger("azure").setLevel(logging.WARNING)
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    init_db()
+    ensure_index()
+
+    path = Path(args.path)
+    files = sorted(path.glob("*.pdf")) if path.is_dir() else [path]
+    for pdf_file in files:
+        ingest_file(pdf_file, args.company, args.year)
 
 
 if __name__ == "__main__":
-    ingest_directory("data/raw pdfs")
-    # ingest_document("data/raw_pdfs/2024_Apple.pdf")
+    main()

@@ -1,80 +1,50 @@
+"""Convert PDF annual reports to Markdown, keeping track of page numbers."""
+
+from dataclasses import dataclass
 from pathlib import Path
 
 import pymupdf4llm
 
 
+@dataclass
+class MarkdownPage:
+    number: int
+    text: str
+
+
 class PDFToMarkdownConverter:
-    """Convert PDF documents to Markdown."""
+    """Convert PDF documents to Markdown (tables and headings are preserved)."""
 
-    def convert_pdf(self, pdf_path: str, output_dir: str) -> str:
-        """
-        Convert a PDF document to Markdown.
-
-        Args:
-            pdf_path: Source PDF path.
-            output_dir: Output markdown directory.
-
-        Returns:
-            Generated markdown file path.
-        """
+    def convert_pages(self, pdf_path: str) -> list[MarkdownPage]:
         pdf_file = Path(pdf_path)
-
         if not pdf_file.exists():
             raise FileNotFoundError(f"PDF file not found: {pdf_path}")
 
+        chunks = pymupdf4llm.to_markdown(str(pdf_file), page_chunks=True, show_progress=False)
+        pages = []
+        for index, chunk in enumerate(chunks, start=1):
+            metadata = chunk.get("metadata") or {}
+            number = metadata.get("page_number") or metadata.get("page") or index
+            pages.append(MarkdownPage(number=int(number), text=chunk.get("text") or ""))
+        return pages
+
+    def convert_pdf(self, pdf_path: str, output_dir: str) -> tuple[str, list[MarkdownPage]]:
+        """Convert a PDF and save the Markdown next to other converted reports.
+
+        Returns the Markdown file path and the per-page Markdown.
+        """
+        pages = self.convert_pages(pdf_path)
         output_path = Path(output_dir)
         output_path.mkdir(parents=True, exist_ok=True)
-
-        markdown_content = pymupdf4llm.to_markdown(str(pdf_file))
-
-        markdown_file = output_path / f"{pdf_file.stem}.md"
-
-        markdown_file.write_text(
-            markdown_content,
-            encoding="utf-8"
-        )
-
-        return str(markdown_file)
-
-    def convert_directory(self, input_dir: str, output_dir: str) -> list[str]:
-        """
-        Convert all PDFs from a directory to Markdown.
-
-        Args:
-            input_dir: Directory containing PDF files.
-            output_dir: Directory to save markdown files.
-
-        Returns:
-            List of generated markdown file paths.
-        """
-        input_path = Path(input_dir)
-        markdown_files = []
-
-        for pdf_file in input_path.glob("*.pdf"):
-            markdown_file = self.convert_pdf(
-                pdf_path=str(pdf_file),
-                output_dir=output_dir
-            )
-
-            markdown_files.append(markdown_file)
-
-        return markdown_files
+        markdown_file = output_path / f"{Path(pdf_path).stem}.md"
+        markdown_file.write_text("\n\n".join(page.text for page in pages), encoding="utf-8")
+        return str(markdown_file), pages
 
 
 if __name__ == "__main__":
+    import sys
+
     repo_root = Path(__file__).resolve().parents[1]
-
-    input_dir = repo_root / "data" / "raw pdfs"
-    output_dir = repo_root / "data" / "markdown"
-
-    converter = PDFToMarkdownConverter()
-
-    markdown_files = converter.convert_directory(
-        input_dir=str(input_dir),
-        output_dir=str(output_dir)
-    )
-
-    print(f"Successfully converted {len(markdown_files)} PDF(s):")
-
-    for markdown_file in markdown_files:
-        print(f"  - {markdown_file}")
+    source = sys.argv[1] if len(sys.argv) > 1 else str(repo_root / "data" / "raw pdfs" / "2024_Apple.pdf")
+    path, converted = PDFToMarkdownConverter().convert_pdf(source, str(repo_root / "data" / "markdown"))
+    print(f"Converted {len(converted)} pages -> {path}")
