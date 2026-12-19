@@ -1,0 +1,72 @@
+# AKS deployment for FinSight (image pulled from Azure Container Registry).
+#
+#   kubectl create secret generic finsight-secrets --from-env-file=.env
+#   kubectl apply -f deploy/k8s/finsight.yaml
+#
+# The app keeps its SQLite database and uploaded PDFs on the persistent volume below,
+# so it runs as a single replica. Point DATABASE_URL at a server database to scale out.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: finsight-data
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: managed-csi
+  resources:
+    requests:
+      storage: 5Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: finsight
+  labels: { app: finsight }
+spec:
+  replicas: 1
+  strategy: { type: Recreate }
+  selector:
+    matchLabels: { app: finsight }
+  template:
+    metadata:
+      labels: { app: finsight }
+    spec:
+      securityContext:
+        fsGroup: 1000
+      containers:
+        - name: finsight
+          image: <your-registry>.azurecr.io/finsight:latest
+          ports:
+            - containerPort: 8000
+          envFrom:
+            - secretRef:
+                name: finsight-secrets
+          env:
+            - name: DATA_DIR
+              value: /data
+          volumeMounts:
+            - name: data
+              mountPath: /data
+          readinessProbe:
+            httpGet: { path: /api/health, port: 8000 }
+            initialDelaySeconds: 5
+          livenessProbe:
+            httpGet: { path: /api/health, port: 8000 }
+            initialDelaySeconds: 20
+          resources:
+            requests: { cpu: 250m, memory: 512Mi }
+            limits: { cpu: "1", memory: 1Gi }
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: finsight-data
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: finsight
+spec:
+  type: LoadBalancer
+  selector: { app: finsight }
+  ports:
+    - port: 80
+      targetPort: 8000

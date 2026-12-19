@@ -60,3 +60,12 @@ Thumbs.db
 htmlcov/
 .mypy_cache/
 .ruff_cache/
+
+# Local app data (SQLite database, uploaded reports)
+data/*.db
+data/*.db-*
+data/uploads/
+
+# Frontend
+frontend/node_modules/
+frontend/dist/
